@@ -8,7 +8,7 @@
 
 **S3GW** is an open-source, On-Prem/DIY cybersecurity gateway built for **DevOps, DevSecOps, Cloud Engineers, and SOC teams**. Running at the Cloudflare Edge with **<5ms overhead**, S3GW acts as a transparent S3 reverse-proxy, an inline Threat Firewall (IPS), a Zero-Exposure Presigned URL Cloaking Engine, and a real-time SIEM audit logger.
 
-Whether you manage 1 or 100 buckets across **AWS S3, Cloudflare R2, Scaleway, OVHcloud, Leviia, Wasabi, Hetzner, or Backblaze B2**, a **single S3GW Worker** routes, inspects, and translates every request using isolated per-bucket KV policies—**without exposing your real S3 endpoints, bucket names, or cloud IAM keys**.
+Whether you manage 1 or 100 buckets across **AWS S3, MinIO, Ceph, RustFS, Cloudflare R2, Scaleway, OVHcloud, Leviia, Wasabi, Hetzner, or Backblaze B2**, a **single S3GW Worker** routes, inspects, and translates every request using isolated per-bucket KV policies—**without exposing your real S3 endpoints, bucket names, or cloud IAM keys**.
 
 ---
 
@@ -38,6 +38,7 @@ Whether you manage 1 or 100 buckets across **AWS S3, Cloudflare R2, Scaleway, OV
 
 ### Pillar 1: Inline S3 Firewall & IPS (Zero-Trust Perimeter)
 Every virtual access key is hardened at the Edge before traffic ever reaches your storage provider:
+- **PickBucket (`CVE-2026-97731`) Edge Virtual Patch (Always-On):** Enforces strict AWS SigV4 header-signing semantics on both presigned query URLs and header-signed requests—every `x-amz-*` header sent on the wire (including `x-amz-copy-source`, `x-amz-copy-source-range`, `x-amz-metadata-directive`) **must** be explicitly covered by `SignedHeaders` (`403 AccessDenied`). Also blocks OpenStack Swift copy headers (`X-Copy-From`, `X-Copy-From-Account`), blocks copy-injection on cloaked `/dl/` and `/s/` upload tokens, and strips any unsigned `x-amz-*` or Swift copy header before re-signing upstream—virtual-patching unpatched open-source **MinIO**, Ceph, NooBaa, and S3-compatible servers in 5 minutes with zero backend changes.
 - **Strict Bucket & Copy-Source Isolation:** Blocks unauthorized bucket access and cross-bucket `x-amz-copy-source` exfiltration attempts.
 - **Recursive Path Normalization:** Decodes multi-pass URI encodings (`%252e%252e`) to block path traversal attacks (`400 InvalidURI`).
 - **IPv4 / IPv6 & CIDR Filtering:** Full support for IPv4, canonicalized IPv6, IPv4-mapped IPv6 (`::ffff:0:0/96`), and CIDR ranges.
@@ -65,10 +66,11 @@ Built as a **Zero-Trust Storage Gateway for Autonomous AI Agents** (LangChain, L
 - **Zero Master IAM Exposure:** AI agents authenticate using virtual gateway credentials; real AWS/Scaleway/OVH/R2 keys never enter agent prompts, sandboxes, or runtime memory, and can be revoked in 1ms.
 - **Agent & Workflow Attribution Headers (Optional, Non-Blocking):** Clients and orchestration frameworks can attach `X-Agent-ID`, `X-Workflow-ID`, and `X-Session-ID` headers to attribute every S3 read/write/delete in the R2 audit trail (`ai_context`), while `User-Agent` and full `listObjects` `prefix`/`delimiter` exploration paths are always recorded.
 - **Stealth Canary Tripwires (`canary_paths`):** Configure honeypot object paths (exact keys or `folder/*` wildcards) inside `security_policy.canary_paths`. Any `GET`, `DELETE`, or batch `deleteObjects` touching a canary passes through stealthily (no warning returned to the caller), logs with `risk_level: "critical"` + `flag: "canary_tripped"`, and triggers an immediate webhook alert.
-- **Real-Time SOC Webhook Alerting (`alerting.webhook_url` / `ALERT_WEBHOOK_URL`):** Sends structured plain-text + JSON incident alerts (compatible with PagerDuty, Slack, Teams, ntfy, or custom SIEM webhooks) on **3 critical events**:
+- **Real-Time SOC Webhook Alerting (`alerting.webhook_url` / `ALERT_WEBHOOK_URL`):** Sends structured plain-text + JSON incident alerts (compatible with PagerDuty, Slack, Teams, ntfy, or custom SIEM webhooks) on **4 critical events**:
   1. `s3gw.security.canary_tripped` — Stealth canary honeypot accessed (`GET`/`DELETE`).
   2. `s3gw.security.ransomware_killswitch_triggered` — Ransomware extension upload blocked at the Edge (`403`).
   3. `s3gw.security.dlp_quarantine_triggered` — Mass exfiltration, scraping loop, or mass-delete quota exceeded (`429` quarantine activated).
+  4. `s3gw.security.pickbucket_attack_blocked` — PickBucket unsigned `x-amz-copy-source` or Swift `X-Copy-From` injection blocked at the Edge (`403`).
 
 ---
 
