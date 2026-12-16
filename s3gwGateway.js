@@ -45,6 +45,35 @@ const PRESIGN_SIGV4_QUERY_KEYS = new Set([
     "x-amz-security-token",
 ]);
 
+// PickBucket (CVE-2026-97731 & 30+ S3/Swift implementations) defense-in-depth header rules:
+// AWS S3 requires every x-amz-* header on the wire to be explicitly covered by SignedHeaders.
+// Third-party servers (MinIO, Supabase, Ceph, Swift, RustFS, NooBaa, rclone, etc.) accepted unsigned
+// x-amz-copy-source / X-Copy-From headers on presigned PUT URLs, turning uploads into arbitrary CopyObject exfiltration.
+const SWIFT_COPY_HEADERS = new Set([
+    "x-copy-from",
+    "x-copy-from-account",
+]);
+
+const PICKBUCKET_HIGH_RISK_AMZ_HEADERS = new Set([
+    "x-amz-copy-source",
+    "x-amz-copy-source-range",
+    "x-amz-copy-source-if-match",
+    "x-amz-copy-source-if-none-match",
+    "x-amz-copy-source-if-modified-since",
+    "x-amz-copy-source-if-unmodified-since",
+    "x-amz-metadata-directive",
+    "x-amz-tagging-directive",
+]);
+
+// Non-action proxy/tracing headers that upstream CDNs or AWS infrastructure may append outside client signing
+const IGNORED_INFRA_AMZ_HEADERS = new Set([
+    "x-amz-cf-id",
+    "x-amz-cf-pop",
+    "x-amz-trace-id",
+    "x-amz-id-2",
+    "x-amz-request-id",
+]);
+
 const CLOAKED_HEADER_PREFIXES = [
     "x-amz-",
     "x-scw-",
@@ -189,6 +218,9 @@ export default {
         }
 
         if (rawTargetPath === "/_s3gw/presign") {
+            if (isPresignedCloakingDisabled(env)) {
+                return errorResponse(404, "NotFound", "Presigned URL cloaking endpoint is disabled on this gateway.", configuredGatewayHost, request, corsAllowedOrigins);
+            }
             return handlePresignMintRequest({
                 request, env, ctx, url, startMs, configuredGatewayHost, corsAllowedOrigins,
                 authHeader, sourceIP, method, contentLength, userAgent, country, city, asn, asOrganization,
@@ -197,6 +229,9 @@ export default {
         }
 
         if (rawTargetPath.startsWith("/dl/") || rawTargetPath.startsWith("/s/")) {
+            if (isPresignedCloakingDisabled(env)) {
+                return errorResponse(404, "NotFound", "Presigned URL cloaking endpoint is disabled on this gateway.", configuredGatewayHost, request, corsAllowedOrigins);
+            }
             return handleCloakedTokenRequest({
                 request, env, ctx, url, rawTargetPath, startMs, configuredGatewayHost, corsAllowedOrigins,
                 sourceIP, method, contentLength, userAgent, country, city, asn, asOrganization,
@@ -245,7 +280,7 @@ export default {
                 queryPrefix,
                 queryDelimiter
             });
-            if (env.R2_GATEWAY && ctx?.waitUntil) {
+            if (getR2Gateway(env) && ctx?.waitUntil) {
                 ctx.waitUntil(writeLog(env, logLicenseKey, logEntry));
             }
             return errorResponse(status, code, message, configuredGatewayHost, request, policyCorsOrigins);
@@ -422,6 +457,43 @@ export default {
             : await verifyAwsSigV4(request, licenseGatewaySecretKey, url);
 
         if (!sigResult.valid) {
+            if (sigResult.blockReason && (sigResult.blockReason.startsWith("PICKBUCKET_") || sigResult.blockReason === "UNSIGNED_AMZ_HEADER")) {
+                if (ctx?.waitUntil) {
+                    ctx.waitUntil(sendSecurityAlertWebhook(env, license, {
+                        alertType: "pickbucket_attack_blocked",
+                        bucket: license.bucket,
+                        key: normalizedPath,
+                        method,
+                        s3Operation,
+                        status: 403,
+                        blockReason: sigResult.blockReason,
+                        offendingHeader: sigResult.offendingHeader || null,
+                        detailMessage: sigResult.message,
+                        sourceIP,
+                        country,
+                        city,
+                        asn,
+                        asOrganization,
+                        userAgent,
+                        agentId,
+                        workflowId,
+                        sessionId,
+                        timestamp: new Date().toISOString()
+                    }));
+                }
+                return logAndReject(
+                    licenseKey,
+                    gwAccessKeyReceived,
+                    license.bucket,
+                    403,
+                    "AccessDenied",
+                    sigResult.message || "Unsigned or forbidden S3 copy/directive header rejected (PickBucket protection).",
+                    sigResult.blockReason,
+                    "critical",
+                    licenseCorsOrigins,
+                    authMeta
+                );
+            }
             const isExpired = sigResult.reason === "RequestExpired";
             const isSkew = sigResult.reason === "RequestTimeTooSkewed" || isExpired;
             return logAndReject(
@@ -507,7 +579,7 @@ export default {
                 license.bucket,
                 429,
                 "SlowDown",
-                `S3GW Exfiltration Guard: Access key is quarantined (${quarantine.reason || "Quota exceeded"}). Try again later.`,
+                `S3 Gateway Exfiltration Guard: Access key is quarantined (${quarantine.reason || "Quota exceeded"}). Try again later.`,
                 "QUARANTINED_BY_QUOTA",
                 "high",
                 licenseCorsOrigins,
@@ -515,11 +587,11 @@ export default {
             );
         }
 
-        const secDecision = checkSecurityPolicy(env, request, url, normalizedPath, license, s3Operation, sourceIP, country, asn, userAgent);
+        const secDecision = checkSecurityPolicy(env, request, url, normalizedPath, license, s3Operation, sourceIP, country, asn, userAgent, { agentId, workflowId, sessionId });
         if (!secDecision.allowed) {
-            if (secDecision.blockReason === "RANSOMWARE_EXTENSION_DETECTED" && ctx?.waitUntil) {
+            if ((secDecision.blockReason === "RANSOMWARE_EXTENSION_DETECTED" || String(secDecision.blockReason || "").startsWith("AI_AGENT_")) && ctx?.waitUntil) {
                 ctx.waitUntil(sendSecurityAlertWebhook(env, license, {
-                    alertType: "ransomware_killswitch",
+                    alertType: secDecision.blockReason === "RANSOMWARE_EXTENSION_DETECTED" ? "ransomware_killswitch" : "ai_guardrail_blocked",
                     bucket: license.bucket,
                     key: normalizedPath,
                     method,
@@ -581,7 +653,7 @@ export default {
                     sessionId,
                     canaryInfo: canaryCheck
                 });
-                if (env.R2_GATEWAY && ctx?.waitUntil) {
+                if (getR2Gateway(env) && ctx?.waitUntil) {
                     ctx.waitUntil(writeLog(env, licenseKey, logEntry));
                 }
                 return synthResp;
@@ -636,14 +708,16 @@ export default {
 
             const quotas = (license.security_policy || license.securityPolicy || {}).dlp_quotas || (license.security_policy || license.securityPolicy || {}).dlpQuotas;
             if (!disableDlpKv && quotas?.max_delete_requests_per_minute && deleteObjectsCount > quotas.max_delete_requests_per_minute) {
-                ctx.waitUntil(trackDlpQuotasAndQuarantine(env, licenseKey, sourceIP, license, method, s3Operation, 0, deleteObjectsCount, alertContext));
+                if (ctx?.waitUntil) {
+                    ctx.waitUntil(trackDlpQuotasAndQuarantine(env, licenseKey, sourceIP, license, method, s3Operation, 0, deleteObjectsCount, alertContext));
+                }
                 return logAndReject(
                     licenseKey,
                     gwAccessKeyReceived,
                     license.bucket,
                     429,
                     "SlowDown",
-                    `S3GW Exfiltration Guard: Batch delete of ${deleteObjectsCount} objects exceeds per-minute delete quota (${quotas.max_delete_requests_per_minute}). Access key is now quarantined.`,
+                    `S3 Gateway Exfiltration Guard: Batch delete of ${deleteObjectsCount} objects exceeds per-minute delete quota (${quotas.max_delete_requests_per_minute}). Access key is now quarantined.`,
                     "QUOTA_DELETE_REQUESTS_PER_MINUTE_EXCEEDED",
                     "critical",
                     licenseCorsOrigins,
@@ -655,18 +729,19 @@ export default {
         const shouldLog = decideShouldLog(method, s3Operation, contentLength) || canaryCheck.hit;
 
         const backendResp = await forwardToBackend(request, url, rawTargetPath, license, env, preReadBodyBuffer, {
-            stripSigV4Query: isQuerySigV4
+            stripSigV4Query: isQuerySigV4,
+            allowedAmzHeaders: sigResult.signedHeadersSet || new Set()
         });
         const durationMs = Date.now() - startMs;
 
         const respBytes = parseInt(backendResp.headers.get("Content-Length") || "0", 10);
         const actualBytes = (method === "GET" || s3Operation === "getObject") ? respBytes : contentLength;
 
-        if (!disableDlpKv && (backendResp.ok || backendResp.status === 304)) {
+        if (!disableDlpKv && (backendResp.ok || backendResp.status === 304) && ctx?.waitUntil) {
             ctx.waitUntil(trackDlpQuotasAndQuarantine(env, licenseKey, sourceIP, license, method, s3Operation, actualBytes, deleteObjectsCount, alertContext));
         }
 
-        if (shouldLog) {
+        if (shouldLog && getR2Gateway(env) && ctx?.waitUntil) {
             const logEntry = buildLogEntry({
                 licenseKey,
                 gwHost: configuredGatewayHost,
@@ -928,6 +1003,11 @@ async function verifyConstantTimeSecret(expectedSecret, providedSecret) {
     return timingSafeEqualBytes(new Uint8Array(h1), new Uint8Array(h2));
 }
 
+function isPresignedCloakingDisabled(env) {
+    const v = String(env?.DISABLE_PRESIGNED_CLOAKING || "").trim().toLowerCase();
+    return v === "true" || v === "1" || env?.DISABLE_PRESIGNED_CLOAKING === true;
+}
+
 function isDlpKvWritesDisabled(env, license) {
     const envDisableStr = String(env?.DISABLE_DLP_KV_WRITES || "").trim().toLowerCase();
     if (envDisableStr === "true" || envDisableStr === "1" || env?.DISABLE_DLP_KV_WRITES === true) return true;
@@ -1000,7 +1080,7 @@ async function handlePresignMintRequest({
             workflowId,
             sessionId
         });
-        if (env.R2_GATEWAY && ctx?.waitUntil) {
+        if (getR2Gateway(env) && ctx?.waitUntil) {
             ctx.waitUntil(writeLog(env, logLicenseKey, logEntry));
         }
         const headers = new Headers({
@@ -1203,7 +1283,7 @@ async function handlePresignMintRequest({
         workflowId,
         sessionId
     });
-    if (env.R2_GATEWAY && ctx?.waitUntil) {
+    if (getR2Gateway(env) && ctx?.waitUntil) {
         ctx.waitUntil(writeLog(env, licenseKey, logEntry));
     }
 
@@ -1262,7 +1342,7 @@ async function handleCloakedTokenRequest({
             sessionId,
             canaryInfo
         });
-        if (env.R2_GATEWAY && ctx?.waitUntil) {
+        if (getR2Gateway(env) && ctx?.waitUntil) {
             ctx.waitUntil(writeLog(env, logLicenseKey, logEntry));
         }
         return errorResponse(status, code, message, configuredGatewayHost, request, policyCorsOrigins);
@@ -1362,6 +1442,51 @@ async function handleCloakedTokenRequest({
         return rejectToken(licenseKey, gwAccessKeyReceived, license.bucket, backendTargetPath, s3Operation, 403, "AccessDenied", `HTTP method '${method}' is not permitted for this link.`, "PRESIGNED_METHOD_NOT_ALLOWED", "high", licenseCorsOrigins, authMeta);
     }
 
+    // PickBucket defense on cloaked presigned URLs (/dl/ & /s/): never allow x-amz-* directive or Swift X-Copy-From headers
+    const cloakedHeaderCheck = validateSignedAmzAndCopyHeaders(request, []);
+    if (!cloakedHeaderCheck.valid) {
+        const blockReason = cloakedHeaderCheck.blockReason === "PICKBUCKET_SWIFT_COPY_FORBIDDEN"
+            ? "PICKBUCKET_SWIFT_COPY_FORBIDDEN"
+            : "PICKBUCKET_CLOAKED_COPY_FORBIDDEN";
+        if (ctx?.waitUntil) {
+            ctx.waitUntil(sendSecurityAlertWebhook(env, license, {
+                alertType: "pickbucket_attack_blocked",
+                bucket: license.bucket,
+                key: backendTargetPath,
+                method,
+                s3Operation,
+                status: 403,
+                blockReason,
+                offendingHeader: cloakedHeaderCheck.offendingHeader || null,
+                detailMessage: cloakedHeaderCheck.message,
+                sourceIP,
+                country,
+                city,
+                asn,
+                asOrganization,
+                userAgent,
+                agentId,
+                workflowId,
+                sessionId,
+                timestamp: new Date().toISOString()
+            }));
+        }
+        return rejectToken(
+            licenseKey,
+            gwAccessKeyReceived,
+            license.bucket,
+            backendTargetPath,
+            s3Operation,
+            403,
+            "AccessDenied",
+            cloakedHeaderCheck.message,
+            blockReason,
+            "critical",
+            licenseCorsOrigins,
+            authMeta
+        );
+    }
+
     if (payload.ip) {
         if (!sourceIP || !ipMatchesCidrOrExact(sourceIP, payload.ip)) {
             return rejectToken(licenseKey, gwAccessKeyReceived, license.bucket, backendTargetPath, s3Operation, 403, "AccessDenied", "Access denied: client IP does not match link binding.", "TOKEN_IP_MISMATCH", "high", licenseCorsOrigins, authMeta);
@@ -1369,14 +1494,14 @@ async function handleCloakedTokenRequest({
     }
 
     if (quarantine) {
-        return rejectToken(licenseKey, gwAccessKeyReceived, license.bucket, backendTargetPath, s3Operation, 429, "SlowDown", `S3GW Exfiltration Guard: Access key is quarantined (${quarantine.reason || "Quota exceeded"}).`, "QUARANTINED_BY_QUOTA", "high", licenseCorsOrigins, authMeta);
+        return rejectToken(licenseKey, gwAccessKeyReceived, license.bucket, backendTargetPath, s3Operation, 429, "SlowDown", `S3 Gateway Exfiltration Guard: Access key is quarantined (${quarantine.reason || "Quota exceeded"}).`, "QUARANTINED_BY_QUOTA", "high", licenseCorsOrigins, authMeta);
     }
 
-    const secDecision = checkSecurityPolicy(env, request, url, backendTargetPath, license, s3Operation, sourceIP, country, asn, userAgent);
+    const secDecision = checkSecurityPolicy(env, request, url, backendTargetPath, license, s3Operation, sourceIP, country, asn, userAgent, { agentId, workflowId, sessionId });
     if (!secDecision.allowed) {
-        if (secDecision.blockReason === "RANSOMWARE_EXTENSION_DETECTED" && ctx?.waitUntil) {
+        if ((secDecision.blockReason === "RANSOMWARE_EXTENSION_DETECTED" || String(secDecision.blockReason || "").startsWith("AI_AGENT_")) && ctx?.waitUntil) {
             ctx.waitUntil(sendSecurityAlertWebhook(env, license, {
-                alertType: "ransomware_killswitch",
+                alertType: secDecision.blockReason === "RANSOMWARE_EXTENSION_DETECTED" ? "ransomware_killswitch" : "ai_guardrail_blocked",
                 bucket: license.bucket,
                 key: backendTargetPath,
                 method,
@@ -1412,7 +1537,8 @@ async function handleCloakedTokenRequest({
     }
 
     const backendResp = await forwardToBackend(request, url, backendTargetPath, license, env, null, {
-        stripAllQuery: true
+        stripAllQuery: true,
+        allowedAmzHeaders: new Set()
     });
     const durationMs = Date.now() - startMs;
 
@@ -1470,7 +1596,7 @@ async function handleCloakedTokenRequest({
         sessionId,
         canaryInfo: canaryCheck
     });
-    if (env.R2_GATEWAY && ctx?.waitUntil) {
+    if (getR2Gateway(env) && ctx?.waitUntil) {
         ctx.waitUntil(writeLog(env, licenseKey, logEntry));
     }
 
@@ -1568,6 +1694,43 @@ function extractAccessKeyFromQuery(searchParams) {
     return slashIdx > 0 ? cred.slice(0, slashIdx) : "-";
 }
 
+function validateSignedAmzAndCopyHeaders(request, signedHeadersList) {
+    const signedSet = new Set(
+        (signedHeadersList || []).map(h => String(h || "").trim().toLowerCase()).filter(Boolean)
+    );
+    for (const [key] of request.headers.entries()) {
+        const lower = key.toLowerCase();
+        if (SWIFT_COPY_HEADERS.has(lower)) {
+            return {
+                valid: false,
+                reason: "PickBucketSwiftCopyForbidden",
+                blockReason: "PICKBUCKET_SWIFT_COPY_FORBIDDEN",
+                offendingHeader: lower,
+                message: `Forbidden Swift copy header '${lower}' blocked by S3 Gateway PickBucket protection.`
+            };
+        }
+        if (lower.startsWith("x-amz-") && !IGNORED_INFRA_AMZ_HEADERS.has(lower) && !signedSet.has(lower)) {
+            if (PICKBUCKET_HIGH_RISK_AMZ_HEADERS.has(lower)) {
+                return {
+                    valid: false,
+                    reason: "PickBucketUnsignedCopyHeader",
+                    blockReason: "PICKBUCKET_UNSIGNED_COPY_SOURCE",
+                    offendingHeader: lower,
+                    message: `Unsigned S3 copy/directive header '${lower}' is not covered by SignedHeaders (PickBucket CVE-2026-97731 protection).`
+                };
+            }
+            return {
+                valid: false,
+                reason: "UnsignedAmzHeader",
+                blockReason: "UNSIGNED_AMZ_HEADER",
+                offendingHeader: lower,
+                message: `Unsigned S3 header '${lower}' must be included in SignedHeaders.`
+            };
+        }
+    }
+    return { valid: true, signedHeadersSet: signedSet };
+}
+
 async function verifyAwsSigV4PresignedQuery(request, gatewaySecret, url, maxTtlSeconds = DEFAULT_MAX_PRESIGN_TTL_SECONDS) {
     try {
         if (!gatewaySecret) return { valid: false, reason: "MissingSecret" };
@@ -1623,6 +1786,10 @@ async function verifyAwsSigV4PresignedQuery(request, gatewaySecret, url, maxTtlS
         }
         const canonicalQueryString = buildCanonicalQueryString(queryForSigning);
         const signedHeaders = signedHeadersStr.split(";");
+        const headerIntegrity = validateSignedAmzAndCopyHeaders(request, signedHeaders);
+        if (!headerIntegrity.valid) {
+            return headerIntegrity;
+        }
         const scope = `${dateStamp}/${region}/${service}/aws4_request`;
         const signingCryptoKey = await getCachedSigningCryptoKey(gatewaySecret, dateStamp, region, service);
 
@@ -1655,7 +1822,7 @@ async function verifyAwsSigV4PresignedQuery(request, gatewaySecret, url, maxTtlS
                 await crypto.subtle.sign("HMAC", signingCryptoKey, enc(stringToSign))
             );
             if (timingSafeEqualBytes(computedSigBytes, receivedSigBytes)) {
-                return { valid: true };
+                return { valid: true, signedHeadersSet: headerIntegrity.signedHeadersSet };
             }
         }
 
@@ -1681,7 +1848,7 @@ function validateCopySourceHeader(rawCopySource, allowedBucket) {
             valid: false,
             sourceBucket,
             blockReason: "CROSS_BUCKET_COPY_FORBIDDEN",
-            message: `Cross-bucket copy from '${sourceBucket}' is forbidden by your S3GW license.`
+            message: `Cross-bucket copy from '${sourceBucket}' is forbidden by your S3 Gateway license.`
         };
     }
     return { valid: true, sourceBucket };
@@ -1793,6 +1960,10 @@ async function verifyAwsSigV4(request, gatewaySecret, url) {
 
         const payloadHash = request.headers.get("X-Amz-Content-Sha256") || "UNSIGNED-PAYLOAD";
         const signedHeaders = signedHeadersStr.split(";");
+        const headerIntegrity = validateSignedAmzAndCopyHeaders(request, signedHeaders);
+        if (!headerIntegrity.valid) {
+            return headerIntegrity;
+        }
         const scope = `${dateStamp}/${region}/${service}/aws4_request`;
 
         const signingCryptoKey = await getCachedSigningCryptoKey(gatewaySecret, dateStamp, region, service);
@@ -1847,7 +2018,7 @@ async function verifyAwsSigV4(request, gatewaySecret, url) {
                     );
 
                     if (timingSafeEqualBytes(computedSigBytes, receivedSigBytes)) {
-                        return { valid: true };
+                        return { valid: true, signedHeadersSet: headerIntegrity.signedHeadersSet };
                     }
                 }
             }
@@ -1943,6 +2114,9 @@ async function forwardToBackend(request, originalUrl, targetPath, license, env, 
     const pathParts = targetPath.split("/").filter(p => p.length > 0);
     const bucketName = pathParts.length > 0 ? pathParts[0] : "";
 
+    // Note: Cloudflare R2 (*.r2.cloudflarestorage.com) intentionally omitted because
+    // virtual-hosted "<bucket>.<accountid>.r2.cloudflarestorage.com" breaks the single-level TLS wildcard;
+    // R2 requires path-style unless the user explicitly sets forceVirtualHost: true with a custom domain.
     const VIRTUAL_HOST_PROVIDERS = [
         "amazonaws.com",
         "cloud.ovh.net",
@@ -1950,7 +2124,6 @@ async function forwardToBackend(request, originalUrl, targetPath, license, env, 
         "backblazeb2.com",
         "wasabisys.com",
         "leviia.com",
-        "r2.cloudflarestorage.com",
         "cloud-object-storage.appdomain.cloud",
         "objectstorage.softlayer.net",
         "aliyuncs.com",
@@ -1990,6 +2163,24 @@ async function forwardToBackend(request, originalUrl, targetPath, license, env, 
     cleanHeaders.delete("CF-Ray");
     cleanHeaders.delete("CF-Visitor");
     cleanHeaders.delete("x-amz-security-token");
+    cleanHeaders.delete("x-copy-from");
+    cleanHeaders.delete("x-copy-from-account");
+
+    // Defense-in-depth (PickBucket): never forward or re-sign any x-amz-* header
+    // that was not explicitly covered by the client's verified SignedHeaders.
+    if (options.allowedAmzHeaders instanceof Set) {
+        const toStrip = [];
+        for (const [k] of cleanHeaders.entries()) {
+            const lk = k.toLowerCase();
+            if (lk.startsWith("x-amz-") && !options.allowedAmzHeaders.has(lk)) {
+                toStrip.push(k);
+            }
+        }
+        for (const k of toStrip) {
+            cleanHeaders.delete(k);
+        }
+    }
+
     cleanHeaders.set("Host", backendHost);
     cleanHeaders.set("X-Amz-Date", amzDate);
     cleanHeaders.set("User-Agent", "S3Client/1.0");
@@ -2329,58 +2520,135 @@ function extractObjectBasename(normalizedPath) {
     return parts[parts.length - 1].toLowerCase();
 }
 
-function checkSecurityPolicy(env, request, url, targetPath, license, s3Operation, sourceIP, country, asn, userAgent) {
+function checkSecurityPolicy(env, request, url, targetPath, license, s3Operation, sourceIP, country, asn, userAgent, aiHeaders = {}) {
     const sec = license.security_policy || license.securityPolicy || {};
-    const envDisableStr = String(env.DISABLE_DLP_KV_WRITES || "").trim().toLowerCase();
-    const auditMode = envDisableStr === "true" || envDisableStr === "1" || env.DISABLE_DLP_KV_WRITES === true || license.disable_dlp_kv_writes === true || String(license.disable_dlp_kv_writes).trim().toLowerCase() === "true";
+    const envAuditStr = String(env?.AUDIT_ONLY_MODE || "").trim().toLowerCase();
+    const auditMode = envAuditStr === "true" || envAuditStr === "1" || env?.AUDIT_ONLY_MODE === true
+        || sec.audit_only_mode === true || sec.auditOnlyMode === true
+        || license.audit_only_mode === true;
+
+    const clientInfo = classifyS3Client(userAgent, aiHeaders);
+    const blockAiAgents = sec.block_ai_agents === true || sec.blockAiAgents === true;
+    const aiReadOnly = sec.ai_read_only === true || sec.aiReadOnly === true;
+    const aiAllowedPrefixes = (sec.ai_allowed_prefixes || sec.aiAllowedPrefixes || [])
+        .map(p => String(p || "").trim().replace(/^\/+/, ""))
+        .filter(Boolean);
+
+    if (clientInfo.isAiAgent && !auditMode) {
+        if (blockAiAgents) {
+            return {
+                allowed: false,
+                status: 403,
+                code: "AccessDenied",
+                message: `Access blocked by S3 Gateway AI Guardrail (AI agent '${clientInfo.detectedClient}' is not allowed on this bucket).`,
+                blockReason: "AI_AGENT_BLOCKED",
+                riskLevel: "high"
+            };
+        }
+
+        const AI_MUTATING_OPS = new Set([
+            "putObject", "copyObject", "uploadPart", "postObject",
+            "createMultipartUpload", "completeMultipartUpload", "abortMultipartUpload",
+            "deleteObject", "deleteObjects", "deleteBucket",
+            "putObjectTagging", "deleteObjectTagging", "putObjectAcl",
+            "putObjectRetention", "putObjectLegalHold"
+        ]);
+        const isMutating = !["GET", "HEAD", "OPTIONS"].includes(request.method) || AI_MUTATING_OPS.has(s3Operation);
+        if (aiReadOnly && isMutating) {
+            return {
+                allowed: false,
+                status: 403,
+                code: "AccessDenied",
+                message: `Operation '${s3Operation}' blocked by S3 Gateway AI Guardrail (AI agents are restricted to read-only access).`,
+                blockReason: "AI_AGENT_WRITE_FORBIDDEN",
+                riskLevel: "high"
+            };
+        }
+
+        if (aiAllowedPrefixes.length > 0) {
+            const bucketPrefix = `/${String(license.bucket || "").replace(/^\/+|\/+$/g, "")}`;
+            let relKey = String(targetPath || "");
+            if (bucketPrefix.length > 1 && (relKey === bucketPrefix || relKey.startsWith(bucketPrefix + "/"))) {
+                relKey = relKey.slice(bucketPrefix.length);
+            }
+            relKey = relKey.replace(/^\/+/, "");
+
+            if (s3Operation === "listObjects") {
+                const listPrefix = String(url?.searchParams?.get("prefix") || "").trim().replace(/^\/+/, "");
+                const listAllowed = Boolean(listPrefix) && aiAllowedPrefixes.some(ap => listPrefix.startsWith(ap));
+                if (!listAllowed) {
+                    return {
+                        allowed: false,
+                        status: 403,
+                        code: "AccessDenied",
+                        message: "ListObjects blocked by S3 Gateway AI Guardrail (AI agents must query within allowed prefixes).",
+                        blockReason: "AI_AGENT_PREFIX_FORBIDDEN",
+                        riskLevel: "high"
+                    };
+                }
+            } else if (s3Operation !== "listBuckets") {
+                const keyAllowed = Boolean(relKey) && aiAllowedPrefixes.some(ap => relKey.startsWith(ap));
+                if (!keyAllowed) {
+                    return {
+                        allowed: false,
+                        status: 403,
+                        code: "AccessDenied",
+                        message: "Object access blocked by S3 Gateway AI Guardrail (key is outside AI allowed prefixes).",
+                        blockReason: "AI_AGENT_PREFIX_FORBIDDEN",
+                        riskLevel: "high"
+                    };
+                }
+            }
+        }
+    }
 
     const blockedUA = sec.blocked_user_agents || sec.blockedUserAgents || [];
     if (userAgent && blockedUA.some(ua => userAgent.toLowerCase().includes(String(ua).toLowerCase()))) {
-        return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3GW Security Policy (User-Agent in denylist).", blockReason: "USER_AGENT_DENYLIST", riskLevel: "high" };
+        return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3 Gateway Security Policy (User-Agent in denylist).", blockReason: "USER_AGENT_DENYLIST", riskLevel: "high" };
     }
 
     if (!auditMode) {
         const allowedUA = sec.allowed_user_agents || sec.allowedUserAgents || [];
         if (allowedUA.length > 0 && (!userAgent || !allowedUA.some(ua => userAgent.toLowerCase().includes(String(ua).toLowerCase())))) {
-            return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3GW Security Policy (User-Agent not in allowlist).", blockReason: "USER_AGENT_NOT_ALLOWED", riskLevel: "high" };
+            return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3 Gateway Security Policy (User-Agent not in allowlist).", blockReason: "USER_AGENT_NOT_ALLOWED", riskLevel: "high" };
         }
     }
 
     const blockedIps = sec.blocked_ips || sec.blockedIps || [];
     if (sourceIP && isIpMatchingList(sourceIP, blockedIps)) {
-        return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3GW Security Policy (IP in denylist).", blockReason: "IP_DENYLIST", riskLevel: "high" };
+        return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3 Gateway Security Policy (IP in denylist).", blockReason: "IP_DENYLIST", riskLevel: "high" };
     }
 
     if (!auditMode) {
         const allowedIps = sec.allowed_ips || sec.allowedIps || [];
         if (allowedIps.length > 0 && (!sourceIP || !isIpMatchingList(sourceIP, allowedIps))) {
-            return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3GW Security Policy (IP not in allowlist).", blockReason: "IP_NOT_ALLOWED", riskLevel: "high" };
+            return { allowed: false, status: 403, code: "AccessDenied", message: "Access blocked by S3 Gateway Security Policy (IP not in allowlist).", blockReason: "IP_NOT_ALLOWED", riskLevel: "high" };
         }
     }
 
     const normCountry = String(country || "Unknown").trim().toUpperCase();
     const blockedCountries = (sec.blocked_countries || sec.blockedCountries || []).map(c => String(c).trim().toUpperCase());
     if (normCountry !== "UNKNOWN" && blockedCountries.includes(normCountry)) {
-        return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3GW Security Policy (Country ${country} is restricted).`, blockReason: "GEO_RESTRICTED", riskLevel: "high" };
+        return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3 Gateway Security Policy (Country ${country} is restricted).`, blockReason: "GEO_RESTRICTED", riskLevel: "high" };
     }
 
     if (!auditMode) {
         const allowedCountries = (sec.allowed_countries || sec.allowedCountries || []).map(c => String(c).trim().toUpperCase());
         if (allowedCountries.length > 0 && (normCountry === "UNKNOWN" || normCountry === "XX" || !allowedCountries.includes(normCountry))) {
-            return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3GW Security Policy (Country ${country} is not allowed).`, blockReason: "GEO_NOT_ALLOWED", riskLevel: "high" };
+            return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3 Gateway Security Policy (Country ${country} is not allowed).`, blockReason: "GEO_NOT_ALLOWED", riskLevel: "high" };
         }
     }
 
     const blockedAsns = (sec.blocked_asns || sec.blockedAsns || []).map(parseAsnNumber).filter(n => !isNaN(n));
     const numAsn = parseAsnNumber(asn);
     if (!isNaN(numAsn) && blockedAsns.includes(numAsn)) {
-        return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3GW Security Policy (ASN ${asn} is restricted).`, blockReason: "ASN_BLOCKED", riskLevel: "high" };
+        return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3 Gateway Security Policy (ASN ${asn} is restricted).`, blockReason: "ASN_BLOCKED", riskLevel: "high" };
     }
 
     if (!auditMode) {
         const allowedAsns = (sec.allowed_asns || sec.allowedAsns || []).map(parseAsnNumber).filter(n => !isNaN(n));
         if (allowedAsns.length > 0 && (isNaN(numAsn) || !allowedAsns.includes(numAsn))) {
-            return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3GW Security Policy (ASN ${asn} is not allowed).`, blockReason: "ASN_NOT_ALLOWED", riskLevel: "high" };
+            return { allowed: false, status: 403, code: "AccessDenied", message: `Access blocked by S3 Gateway Security Policy (ASN ${asn} is not allowed).`, blockReason: "ASN_NOT_ALLOWED", riskLevel: "high" };
         }
     }
 
@@ -2398,7 +2666,7 @@ function checkSecurityPolicy(env, request, url, targetPath, license, s3Operation
         (license.allow_admin_operations !== undefined ? license.allow_admin_operations : true);
 
     if (allowAdmin === false && ADMIN_OPERATIONS.has(s3Operation)) {
-        return { allowed: false, status: 403, code: "AccessDenied", message: `Administrative operation '${s3Operation}' is forbidden by S3GW security policy on this access key.`, blockReason: "ADMIN_OPERATION_FORBIDDEN_BY_GATEWAY_POLICY", riskLevel: "high" };
+        return { allowed: false, status: 403, code: "AccessDenied", message: `Administrative operation '${s3Operation}' is forbidden by S3 Gateway security policy on this access key.`, blockReason: "ADMIN_OPERATION_FORBIDDEN_BY_GATEWAY_POLICY", riskLevel: "high" };
     }
 
     const RANSOMWARE_EXTENSIONS = [
@@ -2451,7 +2719,7 @@ function checkSecurityPolicy(env, request, url, targetPath, license, s3Operation
                         allowed: false,
                         status: 403,
                         code: "AccessDenied",
-                        message: `Ransomware protection triggered: Uploading file with extension '${ext}' is blocked by S3GW killswitch.`,
+                        message: `Ransomware protection triggered: Uploading file with extension '${ext}' is blocked by S3 Gateway killswitch.`,
                         blockReason: "RANSOMWARE_EXTENSION_DETECTED",
                         riskLevel: "critical"
                     };
@@ -2467,7 +2735,7 @@ function checkSecurityPolicy(env, request, url, targetPath, license, s3Operation
                             allowed: false,
                             status: 403,
                             code: "AccessDenied",
-                            message: "Access blocked by S3GW Security Policy (File extension not in allowlist).",
+                            message: "Access blocked by S3 Gateway Security Policy (File extension not in allowlist).",
                             blockReason: "EXTENSION_NOT_ALLOWED",
                             riskLevel: "high"
                         };
@@ -2481,7 +2749,7 @@ function checkSecurityPolicy(env, request, url, targetPath, license, s3Operation
                     allowed: false,
                     status: 403,
                     code: "AccessDenied",
-                    message: "Access blocked by S3GW Security Policy (File extension not in allowlist).",
+                    message: "Access blocked by S3 Gateway Security Policy (File extension not in allowlist).",
                     blockReason: "EXTENSION_NOT_ALLOWED",
                     riskLevel: "high"
                 };
@@ -2532,6 +2800,7 @@ async function triggerKeyQuarantine(env, licenseKey, sourceIP, quarantinePayload
 
 async function trackDlpQuotasAndQuarantine(env, licenseKey, sourceIP, license, method, s3Operation, actualBytes, deleteObjectsCount = 1, alertContext = null) {
     try {
+        if (isDlpKvWritesDisabled(env, license)) return;
         const sec = license.security_policy || license.securityPolicy || {};
         const quotas = sec.dlp_quotas || sec.dlpQuotas;
         if (!quotas) return;
@@ -2626,10 +2895,133 @@ async function trackDlpQuotasAndQuarantine(env, licenseKey, sourceIP, license, m
     }
 }
 
+const AI_AGENT_UA_SIGNATURES = [
+    ["langchain", "LangChain"],
+    ["langgraph", "LangGraph"],
+    ["llamaindex", "LlamaIndex"],
+    ["llama-index", "LlamaIndex"],
+    ["modelcontextprotocol", "MCP"],
+    ["mcp-client", "MCP"],
+    ["mcp-server", "MCP"],
+    ["mcp/", "MCP"],
+    ["anthropic", "Anthropic / Claude"],
+    ["claude", "Anthropic / Claude"],
+    ["openai", "OpenAI"],
+    ["chatgpt", "OpenAI"],
+    ["crewai", "CrewAI"],
+    ["autogen", "AutoGen"],
+    ["pydantic-ai", "PydanticAI"],
+    ["smolagents", "Smolagents"],
+    ["haystack", "Haystack"],
+    ["dspy", "DSPy"],
+    ["bedrock-agent", "AWS Bedrock Agent"],
+    ["vercel-ai", "Vercel AI SDK"],
+    ["mastra", "Mastra"],
+    ["dify", "Dify"],
+    ["flowise", "Flowise"],
+    ["n8n", "n8n"],
+    ["cursor", "Cursor"],
+    ["windsurf", "Windsurf"],
+    ["copilot", "GitHub Copilot"],
+    ["antigravity", "Antigravity"],
+];
+
+const BACKUP_TOOL_UA_SIGNATURES = [
+    ["veeam", "Veeam"],
+    ["proxmox", "Proxmox Backup Server"],
+    ["restic", "Restic"],
+    ["rubrik", "Rubrik"],
+    ["commvault", "Commvault"],
+    ["duplicati", "Duplicati"],
+    ["kopia", "Kopia"],
+    ["velero", "Velero"],
+    ["arq", "Arq Backup"],
+];
+
+const S3_CLI_UA_SIGNATURES = [
+    ["rclone", "rclone"],
+    ["aws-cli", "AWS CLI"],
+    ["s5cmd", "s5cmd"],
+    ["s3cmd", "s3cmd"],
+    ["minio", "MinIO Client"],
+    ["cyberduck", "Cyberduck"],
+    ["mountainduck", "Mountain Duck"],
+    ["winscp", "WinSCP"],
+    ["terraform", "Terraform"],
+    ["opentofu", "OpenTofu"],
+    ["pulumi", "Pulumi"],
+];
+
+const SDK_UA_SIGNATURES = [
+    ["boto3", "AWS SDK Python (boto3)"],
+    ["botocore", "AWS SDK Python (botocore)"],
+    ["aws-sdk-js", "AWS SDK JS"],
+    ["aws-sdk-go", "AWS SDK Go"],
+    ["aws-sdk-rust", "AWS SDK Rust"],
+    ["aws-sdk-java", "AWS SDK Java"],
+    ["aws-sdk-php", "AWS SDK PHP"],
+    ["aws-sdk-dotnet", "AWS SDK .NET"],
+    ["s3fs", "s3fs"],
+    ["goofys", "goofys"],
+    ["python-requests", "Python requests"],
+    ["httpx", "Python httpx"],
+    ["aiohttp", "Python aiohttp"],
+    ["curl/", "curl"],
+    ["wget/", "wget"],
+];
+
+function classifyS3Client(userAgent, { agentId = null, workflowId = null, sessionId = null } = {}) {
+    const ua = String(userAgent || "").trim();
+    const uaLow = ua.toLowerCase();
+    const hasAgentHeaders = Boolean(agentId || workflowId || sessionId);
+
+    for (const [needle, label] of AI_AGENT_UA_SIGNATURES) {
+        if (uaLow.includes(needle)) {
+            return {
+                category: "ai_agent",
+                detectedClient: label,
+                isAiAgent: true,
+                detectedVia: hasAgentHeaders ? "header_and_user_agent" : "user_agent",
+            };
+        }
+    }
+
+    if (hasAgentHeaders) {
+        return {
+            category: "ai_agent",
+            detectedClient: agentId || "Custom AI Agent",
+            isAiAgent: true,
+            detectedVia: "header",
+        };
+    }
+
+    for (const [needle, label] of BACKUP_TOOL_UA_SIGNATURES) {
+        if (uaLow.includes(needle)) {
+            return { category: "backup_tool", detectedClient: label, isAiAgent: false, detectedVia: "user_agent" };
+        }
+    }
+    for (const [needle, label] of S3_CLI_UA_SIGNATURES) {
+        if (uaLow.includes(needle)) {
+            return { category: "s3_cli_sync", detectedClient: label, isAiAgent: false, detectedVia: "user_agent" };
+        }
+    }
+    for (const [needle, label] of SDK_UA_SIGNATURES) {
+        if (uaLow.includes(needle)) {
+            return { category: "sdk_automation", detectedClient: label, isAiAgent: false, detectedVia: "user_agent" };
+        }
+    }
+    if (uaLow.includes("mozilla/") && (uaLow.includes("chrome/") || uaLow.includes("firefox/") || uaLow.includes("safari/") || uaLow.includes("edg/"))) {
+        return { category: "browser", detectedClient: "Web Browser", isAiAgent: false, detectedVia: "user_agent" };
+    }
+    return { category: "unknown", detectedClient: ua ? ua.slice(0, 64) : "Unknown", isAiAgent: false, detectedVia: "none" };
+}
+
 function buildLogEntry({ licenseKey, gwHost, sourceIP, country, city, asn, asOrganization, userAgent, gwAccessKey,
     method, s3Operation, path, bucket, contentLength, status, durationMs, authMeta = undefined, securityDecision = undefined,
     agentId = null, workflowId = null, sessionId = null, canaryInfo = undefined, queryPrefix = null, queryDelimiter = null }) {
     const flags = [];
+    const clientInfo = classifyS3Client(userAgent, { agentId, workflowId, sessionId });
+    if (clientInfo.isAiAgent) flags.push("ai_agent_access");
     if (["deleteObject", "deleteObjects", "deleteBucket"].includes(s3Operation)) flags.push("delete_operation");
     if (["putObject", "copyObject", "uploadPart", "postObject", "createMultipartUpload", "completeMultipartUpload"].includes(s3Operation)) flags.push("write_operation");
     if (s3Operation === "getObject" || s3Operation === "headObject") flags.push("read_operation");
@@ -2672,6 +3064,9 @@ function buildLogEntry({ licenseKey, gwHost, sourceIP, country, city, asn, asOrg
         action = "blocked";
         blockReason = securityDecision.blockReason || "SECURITY_POLICY_VIOLATION";
         riskLevel = securityDecision.riskLevel || "high";
+        if (blockReason.startsWith("PICKBUCKET_") || blockReason === "UNSIGNED_AMZ_HEADER") {
+            flags.push("pickbucket_attack_blocked");
+        }
         flags.push("security_policy_blocked");
         if (blockReason) flags.push(blockReason.toLowerCase());
     }
@@ -2712,6 +3107,9 @@ function buildLogEntry({ licenseKey, gwHost, sourceIP, country, city, asn, asOrg
             asn,
             as_organization: asOrganization,
             user_agent: userAgent || null,
+            client_category: clientInfo.category,
+            detected_client: clientInfo.detectedClient,
+            is_ai_agent: clientInfo.isAiAgent,
             access_key_used: gwAccessKey,
             auth_mode: authMeta?.mode || "sigv4_header",
         },
@@ -2734,11 +3132,13 @@ function buildLogEntry({ licenseKey, gwHost, sourceIP, country, city, asn, asOrg
         entry.security.matched_canary = canaryInfo.matchedCanary || null;
     }
 
-    if (agentId || workflowId || sessionId) {
+    if (clientInfo.isAiAgent || agentId || workflowId || sessionId) {
         entry.ai_context = {
             agent_id: agentId || null,
             workflow_id: workflowId || null,
             session_id: sessionId || null,
+            detected_agent: clientInfo.isAiAgent ? clientInfo.detectedClient : null,
+            detected_via: clientInfo.detectedVia,
         };
     }
 
@@ -2844,6 +3244,21 @@ function checkBatchDeleteCanaryHit(xmlText, license) {
     return { hit: false };
 }
 
+function isSafePublicHttpsWebhookUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+        const u = new URL(rawUrl.trim());
+        if (u.protocol !== "https:") return false;
+        const h = u.hostname.toLowerCase();
+        if (!h || h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".localhost")) return false;
+        if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
+        if (h === "::1" || h === "[::1]" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 async function sendSecurityAlertWebhook(env, license, alertInfo) {
     try {
         const webhookUrl = license?.security_policy?.alerting?.webhook_url
@@ -2851,8 +3266,8 @@ async function sendSecurityAlertWebhook(env, license, alertInfo) {
             || env?.ALERT_WEBHOOK_URL
             || DEFAULT_ALERT_WEBHOOK_URL;
 
-        if (!webhookUrl || webhookUrl === DEFAULT_ALERT_WEBHOOK_URL || webhookUrl.includes("example.com")) {
-            console.warn("sendSecurityAlertWebhook: Default placeholder webhook URL detected. Configure ALERT_WEBHOOK_URL in environment or license.security_policy.alerting.webhook_url to receive live alerts.");
+        if (!webhookUrl || webhookUrl === DEFAULT_ALERT_WEBHOOK_URL || webhookUrl.includes("example.com") || !isSafePublicHttpsWebhookUrl(webhookUrl)) {
+            console.warn("sendSecurityAlertWebhook: Webhook URL missing, placeholder, or unsafe. Configure a valid public HTTPS URL in license.security_policy.alerting.webhook_url.");
             return;
         }
 
@@ -2879,7 +3294,25 @@ async function sendSecurityAlertWebhook(env, license, alertInfo) {
             "Immediate SOC investigation recommended.",
         ];
 
-        if (alertType === "ransomware_killswitch") {
+        if (alertType === "pickbucket_attack_blocked") {
+            eventName = "s3gw.security.pickbucket_attack_blocked";
+            headerTitle = "[ALERT] S3 Gateway Security Incident: PickBucket (CVE-2026-97731) Attack Blocked";
+            jsonTitle = "[SECURITY ALERT] PickBucket S3 Copy Header Injection Blocked - S3 Gateway";
+            summary = `S3 Gateway blocked PickBucket header injection ('${alertInfo.offendingHeader || "x-amz-copy-source"}') on '${alertInfo.key}' in bucket '${alertInfo.bucket}' from IP ${alertInfo.sourceIP}`;
+            detailLines = [
+                `- Bucket: ${alertInfo.bucket || "unknown"}`,
+                `- Targeted Key: ${alertInfo.key || "unknown"}`,
+                `- Operation: ${alertInfo.s3Operation || "unknown"} (${alertInfo.method || "unknown"})`,
+                `- Offending Header: ${alertInfo.offendingHeader || "unknown"}`,
+                `- Block Reason: ${alertInfo.blockReason || "PICKBUCKET_UNSIGNED_COPY_SOURCE"}`,
+                `- Detail: ${alertInfo.detailMessage || "Unsigned or forbidden S3 copy/directive header rejected"}`,
+            ];
+            actionLines = [
+                "Request was dropped at the Cloudflare Edge (HTTP 403) before reaching the S3 backend.",
+                "Event recorded in audit log with risk_level=critical and flag=pickbucket_attack_blocked.",
+                "Investigate the caller IP and inspect how the presigned upload link was issued.",
+            ];
+        } else if (alertType === "ransomware_killswitch") {
             eventName = "s3gw.security.ransomware_killswitch_triggered";
             headerTitle = "[ALERT] S3 Gateway Security Incident: Ransomware Extension Killswitch Triggered";
             jsonTitle = "[SECURITY ALERT] Ransomware Killswitch Triggered - S3 Gateway";
@@ -2895,6 +3328,22 @@ async function sendSecurityAlertWebhook(env, license, alertInfo) {
             actionLines = [
                 "Upload was blocked inline at the S3 Gateway Edge before reaching backend storage.",
                 "Isolate the source host/agent and verify credentials immediately.",
+            ];
+        } else if (alertType === "ai_guardrail_blocked") {
+            eventName = "s3gw.security.ai_guardrail_blocked";
+            headerTitle = "[ALERT] S3 Gateway Security Incident: AI Agent Guardrail Blocked Request";
+            jsonTitle = "[SECURITY ALERT] AI Agent Guardrail Triggered - S3 Gateway";
+            summary = `S3 Gateway blocked AI agent request (${alertInfo.blockReason || "AI_AGENT_BLOCKED"}) on bucket '${alertInfo.bucket}' key '${alertInfo.key}' from IP ${alertInfo.sourceIP}`;
+            detailLines = [
+                `- Bucket: ${alertInfo.bucket || "unknown"}`,
+                `- Targeted Key: ${alertInfo.key || "unknown"}`,
+                `- Operation: ${alertInfo.s3Operation || "unknown"} (${alertInfo.method || "unknown"})`,
+                `- Block Reason: ${alertInfo.blockReason || "AI_AGENT_BLOCKED"}`,
+                `- Response Status: ${alertInfo.status || 403} (Blocked at edge)`,
+            ];
+            actionLines = [
+                "AI agent request was blocked inline before reaching the S3 bucket.",
+                "Review agent identity, prefix scope, and read-only policy.",
             ];
         } else if (alertType === "dlp_quarantine") {
             eventName = "s3gw.security.dlp_quarantine_triggered";
@@ -2923,7 +3372,7 @@ async function sendSecurityAlertWebhook(env, license, alertInfo) {
         const plainTextAlert = [
             headerTitle,
             "Severity: CRITICAL",
-            "Source: S3 Gateway (s3gw)",
+            "Source: S3 Gateway",
             `Timestamp: ${tsIso}`,
             "",
             "INCIDENT DETAILS:",
@@ -2943,7 +3392,7 @@ async function sendSecurityAlertWebhook(env, license, alertInfo) {
 
         const payload = {
             event: eventName,
-            source: "S3 Gateway (s3gw)",
+            source: "S3 Gateway",
             severity: "CRITICAL",
             timestamp: tsIso,
             title: jsonTitle,
@@ -2994,65 +3443,65 @@ async function sendCanaryWebhook(env, license, alertInfo) {
     return sendSecurityAlertWebhook(env, license, { ...alertInfo, alertType: "canary_tripped" });
 }
 
-function extractAccessKeyFromAuth(authHeader) {
-    const match = authHeader.match(/Credential=([^/,]+)/);
-    return match ? match[1] : "-";
-}
+    function extractAccessKeyFromAuth(authHeader) {
+        const match = authHeader.match(/Credential=([^/,]+)/);
+        return match ? match[1] : "-";
+    }
 
-function uriEncode(str) {
-    return encodeURIComponent(str).replace(/[!'()*]/g, function (c) {
-        return "%" + c.charCodeAt(0).toString(16).toUpperCase();
-    });
-}
+    function uriEncode(str) {
+        return encodeURIComponent(str).replace(/[!'()*]/g, function (c) {
+            return "%" + c.charCodeAt(0).toString(16).toUpperCase();
+        });
+    }
 
-function escapeXml(str) {
-    return String(str ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&apos;");
-}
+    function escapeXml(str) {
+        return String(str ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&apos;");
+    }
 
-function parseAllowedOrigins(rawOrigins) {
-    if (!rawOrigins) return [];
-    if (Array.isArray(rawOrigins)) return rawOrigins.map(o => String(o).trim()).filter(Boolean);
-    return String(rawOrigins).split(",").map(o => o.trim()).filter(Boolean);
-}
+    function parseAllowedOrigins(rawOrigins) {
+        if (!rawOrigins) return [];
+        if (Array.isArray(rawOrigins)) return rawOrigins.map(o => String(o).trim()).filter(Boolean);
+        return String(rawOrigins).split(",").map(o => o.trim()).filter(Boolean);
+    }
 
-function applyCorsHeaders(headers, request, allowedOrigins = []) {
-    const reqOrigin = request?.headers?.get("Origin");
-    if (!reqOrigin) return;
+    function applyCorsHeaders(headers, request, allowedOrigins = []) {
+        const reqOrigin = request?.headers?.get("Origin");
+        if (!reqOrigin) return;
 
-    if (allowedOrigins.length > 0) {
-        if (allowedOrigins.includes("*") || allowedOrigins.includes(reqOrigin)) {
-            headers.set("Access-Control-Allow-Origin", allowedOrigins.includes("*") ? "*" : reqOrigin);
-            headers.set("Access-Control-Allow-Methods", "GET, PUT, DELETE, HEAD, POST, OPTIONS");
-            headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Range, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Amz-Copy-Source, X-Amz-Acl, X-Amz-User-Agent");
-            headers.set("Vary", "Origin");
+        if (allowedOrigins.length > 0) {
+            if (allowedOrigins.includes("*") || allowedOrigins.includes(reqOrigin)) {
+                headers.set("Access-Control-Allow-Origin", allowedOrigins.includes("*") ? "*" : reqOrigin);
+                headers.set("Access-Control-Allow-Methods", "GET, PUT, DELETE, HEAD, POST, OPTIONS");
+                headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Range, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Amz-Copy-Source, X-Amz-Acl, X-Amz-User-Agent, X-Agent-ID, X-Workflow-ID, X-Session-ID");
+                headers.set("Vary", "Origin");
+            }
         }
     }
-}
 
-function handleOptionsPreflight(request, allowedOrigins = []) {
-    const headers = new Headers({
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "no-store"
-    });
-    const reqOrigin = request.headers.get("Origin");
-    if (reqOrigin && allowedOrigins.length > 0 && (allowedOrigins.includes("*") || allowedOrigins.includes(reqOrigin))) {
-        headers.set("Access-Control-Allow-Origin", allowedOrigins.includes("*") ? "*" : reqOrigin);
-        headers.set("Access-Control-Allow-Methods", "GET, PUT, DELETE, HEAD, POST, OPTIONS");
-        headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Range, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Amz-Copy-Source, X-Amz-Acl, X-Amz-User-Agent");
-        headers.set("Access-Control-Max-Age", "86400");
-        headers.set("Vary", "Origin");
+    function handleOptionsPreflight(request, allowedOrigins = []) {
+        const headers = new Headers({
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store"
+        });
+        const reqOrigin = request.headers.get("Origin");
+        if (reqOrigin && allowedOrigins.length > 0 && (allowedOrigins.includes("*") || allowedOrigins.includes(reqOrigin))) {
+            headers.set("Access-Control-Allow-Origin", allowedOrigins.includes("*") ? "*" : reqOrigin);
+            headers.set("Access-Control-Allow-Methods", "GET, PUT, DELETE, HEAD, POST, OPTIONS");
+            headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Range, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Amz-Copy-Source, X-Amz-Acl, X-Amz-User-Agent, X-Agent-ID, X-Workflow-ID, X-Session-ID");
+            headers.set("Access-Control-Max-Age", "86400");
+            headers.set("Vary", "Origin");
+        }
+        return new Response(null, { status: 204, headers });
     }
-    return new Response(null, { status: 204, headers });
-}
 
-function buildSyntheticListBucketsResponse(license, request, allowedOrigins = []) {
-    const createdDate = license.gateway?.created_at || "2026-01-01T00:00:00.000Z";
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    function buildSyntheticListBucketsResponse(license, request, allowedOrigins = []) {
+        const createdDate = license.gateway?.created_at || "2026-01-01T00:00:00.000Z";
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Owner>
     <ID>0000000000000000000000000000000000000000000000000000000000000001</ID>
@@ -3065,142 +3514,142 @@ function buildSyntheticListBucketsResponse(license, request, allowedOrigins = []
     </Bucket>
   </Buckets>
 </ListAllMyBucketsResult>`;
-    const headers = new Headers({
-        "Content-Type": "application/xml; charset=utf-8",
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "no-store"
-    });
-    applyCorsHeaders(headers, request, allowedOrigins);
-    return new Response(xml, { status: 200, headers });
-}
-
-function generateOpaqueHostId() {
-    const bytes = new Uint8Array(56);
-    crypto.getRandomValues(bytes);
-    let bin = "";
-    for (let i = 0; i < bytes.length; i++) {
-        bin += String.fromCharCode(bytes[i]);
+        const headers = new Headers({
+            "Content-Type": "application/xml; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store"
+        });
+        applyCorsHeaders(headers, request, allowedOrigins);
+        return new Response(xml, { status: 200, headers });
     }
-    return btoa(bin);
-}
 
-function genericS3ErrorMessage(code, status) {
-    switch (code) {
-        case "InvalidAccessKeyId":
-            return "The AWS Access Key Id you provided does not exist in our records.";
-        case "SignatureDoesNotMatch":
-            return "The request signature we calculated does not match the signature you provided. Check your key and signing method.";
-        case "RequestTimeTooSkewed":
-            return "The difference between the request time and the current time is too large.";
-        case "SlowDown":
-            return "Please reduce your request rate.";
-        case "InvalidURI":
-            return "Couldn't parse the specified URI.";
-        case "NoSuchBucket":
-            return "The specified bucket does not exist.";
-        case "NoSuchKey":
-            return "The specified key does not exist.";
-        case "MethodNotAllowed":
-            return "The specified method is not allowed against this resource.";
-        case "AccessDenied":
-        default:
-            if (status === 429) return "Please reduce your request rate.";
-            if (status === 400) return "Bad Request";
-            return "Access Denied";
+    function generateOpaqueHostId() {
+        const bytes = new Uint8Array(56);
+        crypto.getRandomValues(bytes);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) {
+            bin += String.fromCharCode(bytes[i]);
+        }
+        return btoa(bin);
     }
-}
 
-function errorResponse(status, code, _internalMessage, _gwHost = "", request = null, allowedOrigins = []) {
-    const reqId = generateRandomHex(8).toUpperCase();
-    const hostId = generateOpaqueHostId();
-    const publicMessage = genericS3ErrorMessage(code, status);
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    function genericS3ErrorMessage(code, status) {
+        switch (code) {
+            case "InvalidAccessKeyId":
+                return "The AWS Access Key Id you provided does not exist in our records.";
+            case "SignatureDoesNotMatch":
+                return "The request signature we calculated does not match the signature you provided. Check your key and signing method.";
+            case "RequestTimeTooSkewed":
+                return "The difference between the request time and the current time is too large.";
+            case "SlowDown":
+                return "Please reduce your request rate.";
+            case "InvalidURI":
+                return "Couldn't parse the specified URI.";
+            case "NoSuchBucket":
+                return "The specified bucket does not exist.";
+            case "NoSuchKey":
+                return "The specified key does not exist.";
+            case "MethodNotAllowed":
+                return "The specified method is not allowed against this resource.";
+            case "AccessDenied":
+            default:
+                if (status === 429) return "Please reduce your request rate.";
+                if (status === 400) return "Bad Request";
+                return "Access Denied";
+        }
+    }
+
+    function errorResponse(status, code, _internalMessage, _gwHost = "", request = null, allowedOrigins = []) {
+        const reqId = generateRandomHex(8).toUpperCase();
+        const hostId = generateOpaqueHostId();
+        const publicMessage = genericS3ErrorMessage(code, status);
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <Error>
   <Code>${escapeXml(code)}</Code>
   <Message>${escapeXml(publicMessage)}</Message>
   <RequestId>${escapeXml(reqId)}</RequestId>
   <HostId>${escapeXml(hostId)}</HostId>
 </Error>`;
-    const headers = new Headers({
-        "Content-Type": "application/xml; charset=utf-8",
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "no-transform, no-store",
-        "x-amz-request-id": reqId,
-        "x-amz-id-2": hostId,
-    });
-    applyCorsHeaders(headers, request, allowedOrigins);
-    return new Response(xml, { status, headers });
-}
+        const headers = new Headers({
+            "Content-Type": "application/xml; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-transform, no-store",
+            "x-amz-request-id": reqId,
+            "x-amz-id-2": hostId,
+        });
+        applyCorsHeaders(headers, request, allowedOrigins);
+        return new Response(xml, { status, headers });
+    }
 
-function createAwsChunkedDecoderStream() {
-    let buffer = new Uint8Array(0);
-    let state = "HEADER";
-    let bytesRemaining = 0;
+    function createAwsChunkedDecoderStream() {
+        let buffer = new Uint8Array(0);
+        let state = "HEADER";
+        let bytesRemaining = 0;
 
-    return new TransformStream({
-        transform(chunk, controller) {
-            if (state === "DONE") return;
+        return new TransformStream({
+            transform(chunk, controller) {
+                if (state === "DONE") return;
 
-            const newBuf = new Uint8Array(buffer.length + chunk.length);
-            newBuf.set(buffer, 0);
-            newBuf.set(chunk, buffer.length);
-            buffer = newBuf;
+                const newBuf = new Uint8Array(buffer.length + chunk.length);
+                newBuf.set(buffer, 0);
+                newBuf.set(chunk, buffer.length);
+                buffer = newBuf;
 
-            let offset = 0;
-            while (offset < buffer.length) {
-                if (state === "HEADER") {
-                    let crlfIdx = -1;
-                    for (let i = offset; i < buffer.length - 1; i++) {
-                        if (buffer[i] === 13 && buffer[i + 1] === 10) {
-                            crlfIdx = i;
+                let offset = 0;
+                while (offset < buffer.length) {
+                    if (state === "HEADER") {
+                        let crlfIdx = -1;
+                        for (let i = offset; i < buffer.length - 1; i++) {
+                            if (buffer[i] === 13 && buffer[i + 1] === 10) {
+                                crlfIdx = i;
+                                break;
+                            }
+                        }
+                        if (crlfIdx === -1) break;
+
+                        const headerStr = new TextDecoder().decode(buffer.subarray(offset, crlfIdx));
+                        const hexSizeStr = headerStr.split(";")[0].trim();
+                        bytesRemaining = parseInt(hexSizeStr, 16);
+                        offset = crlfIdx + 2;
+
+                        if (isNaN(bytesRemaining)) {
+                            controller.error(new Error("Invalid aws-chunked header: " + headerStr));
+                            return;
+                        }
+
+                        if (bytesRemaining === 0) {
+                            state = "DONE";
+                            break;
+                        } else {
+                            state = "DATA";
+                        }
+                    } else if (state === "DATA") {
+                        const avail = buffer.length - offset;
+                        const toRead = Math.min(avail, bytesRemaining);
+                        if (toRead > 0) {
+                            controller.enqueue(buffer.subarray(offset, offset + toRead));
+                            offset += toRead;
+                            bytesRemaining -= toRead;
+                        }
+                        if (bytesRemaining === 0) {
+                            state = "TRAILING_CRLF";
+                        } else {
                             break;
                         }
-                    }
-                    if (crlfIdx === -1) break;
-
-                    const headerStr = new TextDecoder().decode(buffer.subarray(offset, crlfIdx));
-                    const hexSizeStr = headerStr.split(";")[0].trim();
-                    bytesRemaining = parseInt(hexSizeStr, 16);
-                    offset = crlfIdx + 2;
-
-                    if (isNaN(bytesRemaining)) {
-                        controller.error(new Error("Invalid aws-chunked header: " + headerStr));
-                        return;
-                    }
-
-                    if (bytesRemaining === 0) {
-                        state = "DONE";
-                        break;
-                    } else {
-                        state = "DATA";
-                    }
-                } else if (state === "DATA") {
-                    const avail = buffer.length - offset;
-                    const toRead = Math.min(avail, bytesRemaining);
-                    if (toRead > 0) {
-                        controller.enqueue(buffer.subarray(offset, offset + toRead));
-                        offset += toRead;
-                        bytesRemaining -= toRead;
-                    }
-                    if (bytesRemaining === 0) {
-                        state = "TRAILING_CRLF";
-                    } else {
-                        break;
-                    }
-                } else if (state === "TRAILING_CRLF") {
-                    if (buffer.length - offset < 2) break;
-                    if (buffer[offset] === 13 && buffer[offset + 1] === 10) {
-                        offset += 2;
-                        state = "HEADER";
-                    } else {
-                        controller.error(new Error("Expected CRLF after chunk data"));
-                        return;
+                    } else if (state === "TRAILING_CRLF") {
+                        if (buffer.length - offset < 2) break;
+                        if (buffer[offset] === 13 && buffer[offset + 1] === 10) {
+                            offset += 2;
+                            state = "HEADER";
+                        } else {
+                            controller.error(new Error("Expected CRLF after chunk data"));
+                            return;
+                        }
                     }
                 }
+                if (offset > 0) {
+                    buffer = buffer.slice(offset);
+                }
             }
-            if (offset > 0) {
-                buffer = buffer.slice(offset);
-            }
-        }
-    });
-}
+        });
+    }
