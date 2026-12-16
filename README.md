@@ -1,4 +1,4 @@
-# S3GW — Universal Cloudflare Edge S3 Firewall, IPS & Cloaking Proxy
+# S3 Gateway: Universal Cloudflare Edge S3 Firewall, IPS & Cloaking Proxy
 
 [![Website](https://img.shields.io/badge/Website-s3gw.com-F0B429?labelColor=171310&style=flat-square)](https://s3gw.com)
 [![License: BSL 1.1](https://img.shields.io/badge/License-BSL%201.1-F0B429?labelColor=171310&style=flat-square)](./LICENSE)
@@ -6,55 +6,55 @@
 [![Built by SIENNA](https://img.shields.io/badge/Built%20by-SIENNA%20IT%20Solutions-F0B429?labelColor=171310&style=flat-square)](https://sienna.dev)
 [![tamper Module](https://img.shields.io/badge/Core%20Module%20for-tamper-F0B429?labelColor=171310&style=flat-square)](https://tamper.one)
 
-**S3GW** is an open-source, On-Prem/DIY cybersecurity gateway built for **DevOps, DevSecOps, Cloud Engineers, and SOC teams**. Running at the Cloudflare Edge with **<5ms overhead**, S3GW acts as a transparent S3 reverse-proxy, an inline Threat Firewall (IPS), a Zero-Exposure Presigned URL Cloaking Engine, and a real-time SIEM audit logger.
+**S3 Gateway** ([s3gw.com](https://s3gw.com)) is an open-source, self-hosted cybersecurity gateway built for **DevOps, DevSecOps, Cloud Engineers, and SOC teams**. Running at the Cloudflare Edge with **<5ms overhead**, S3 Gateway acts as a transparent S3 reverse proxy, an inline Threat Firewall (IPS), an always-on PickBucket (`CVE-2026-97731`) Edge virtual patch, a Zero-Exposure Presigned URL Cloaking Engine, and a real-time SIEM audit logger.
 
-Whether you manage 1 or 100 buckets across **AWS S3, MinIO, Ceph, RustFS, Cloudflare R2, Scaleway, OVHcloud, Leviia, Wasabi, Hetzner, or Backblaze B2**, a **single S3GW Worker** routes, inspects, and translates every request using isolated per-bucket KV policies—**without exposing your real S3 endpoints, bucket names, or cloud IAM keys**.
+Whether you manage 1 or 100 buckets across **AWS S3, MinIO, Ceph, RustFS, Cloudflare R2, Scaleway, OVHcloud, Leviia, Wasabi, Hetzner, or Backblaze B2**, a **single S3 Gateway Worker** routes, inspects, and translates every request using isolated per-bucket KV policies, **without exposing your real S3 endpoints, bucket names, or cloud IAM keys**.
 
 ---
 
-## Core Architecture: 1 Worker, $N$ Buckets, Multi-Cloud Isolation
+## Core Architecture: 1 Worker, N Buckets, Multi-Cloud Isolation
 
 ```
 [ S3 SDK / CLI / Terraform / AI Agents (LangChain, MCP, boto3) / Browser ]
                  │
                  ▼  (Virtual Gateway Keys OR Cloaked /dl/<token> Link)
-     ┌───────────────────────┐
-     │   S3GW Edge Worker    │ ◄─── Cloudflare KV (1 Entry per Bucket)
-     │  • SigV4 & AES-256    │      • Virtual Keys <-> Real Provider Keys
-     │  • Geo/ASN/IP/UA IPS  │      • Ransomware Killswitch & Admin Lock
-     │  • DLP Quotas & Guard │      • Presigned URL Policy & Single-Use
-     │  • AI Telemetry &     │      • Canary Tripwires & Webhook Alerts
-     │    Canary Tripwires   │
-     └──────────┬────────────┘
+     ┌─────────────────────────┐
+     │ S3 Gateway Edge Worker  │ ◄─── Cloudflare KV (1 Entry per Bucket)
+     │  • Strict SigV4 & AES   │      • Virtual Keys <-> Real Provider Keys
+     │  • PickBucket Virtual   │      • Ransomware Killswitch & Admin Lock
+     │    Patch & Geo/ASN IPS  │      • AI Agent Guardrails & Prefix Scope
+     │  • DLP Quotas & Guard   │      • Presigned URL Policy & Single-Use
+     │  • Canary Tripwires     │      • Real-Time SOC Webhook Alerts
+     └──────────┬──────────────┘
                 ├──────────────────► R2 SIEM Audit Bucket (Async JSON Logs)
-                ├──────────────────► Real-Time SOC Webhook Alerts (Canary / Ransomware / DLP)
+                ├──────────────────► Real-Time SOC Webhook Alerts (5 Events)
                 ▼
-[ AWS S3 | Scaleway | OVH | R2 | Wasabi | Leviia ] (100% Private & Cloaked)
+[ AWS S3 | MinIO | Ceph | RustFS | R2 | Scaleway | OVH | Wasabi | B2 ] (Private)
 ```
 
 ---
 
 ## The 4 Pillars of Active S3 Cyber Defense
 
-### Pillar 1: Inline S3 Firewall & IPS (Zero-Trust Perimeter)
+### Pillar 1: Inline S3 Firewall, PickBucket Virtual Patch & IPS
 Every virtual access key is hardened at the Edge before traffic ever reaches your storage provider:
-- **PickBucket (`CVE-2026-97731`) Edge Virtual Patch (Always-On):** Enforces strict AWS SigV4 header-signing semantics on both presigned query URLs and header-signed requests—every `x-amz-*` header sent on the wire (including `x-amz-copy-source`, `x-amz-copy-source-range`, `x-amz-metadata-directive`) **must** be explicitly covered by `SignedHeaders` (`403 AccessDenied`). Also blocks OpenStack Swift copy headers (`X-Copy-From`, `X-Copy-From-Account`), blocks copy-injection on cloaked `/dl/` and `/s/` upload tokens, and strips any unsigned `x-amz-*` or Swift copy header before re-signing upstream—virtual-patching unpatched open-source **MinIO**, Ceph, NooBaa, and S3-compatible servers in 5 minutes with zero backend changes.
-- **Strict Bucket & Copy-Source Isolation:** Blocks unauthorized bucket access and cross-bucket `x-amz-copy-source` exfiltration attempts.
+- **PickBucket (`CVE-2026-97731`) Edge Virtual Patch (Always-On):** Enforces strict AWS SigV4 header-signing rules on both presigned query URLs and header-signed requests. Every `x-amz-*` header sent on the wire (including `x-amz-copy-source`, `x-amz-copy-source-range`, `x-amz-metadata-directive`, `x-amz-tagging-directive`, `x-amz-acl`, and SSE-C headers) **must** be explicitly covered by `SignedHeaders` (`403 AccessDenied`). Also blocks OpenStack Swift copy headers (`X-Copy-From`, `X-Copy-From-Account`), rejects copy injection on cloaked `/dl/` and `/s/` upload tokens, and strips any unvalidated `x-amz-*` or Swift copy header before re-signing upstream. Virtual-patches unpatched open-source **MinIO**, Ceph, NooBaa, and S3-compatible servers in 5 minutes with zero backend changes.
+- **Strict Bucket & Copy-Source Isolation:** Blocks unauthorized bucket access and cross-bucket `x-amz-copy-source` exfiltration attempts (`403 CROSS_BUCKET_COPY_FORBIDDEN`).
 - **Recursive Path Normalization:** Decodes multi-pass URI encodings (`%252e%252e`) to block path traversal attacks (`400 InvalidURI`).
 - **IPv4 / IPv6 & CIDR Filtering:** Full support for IPv4, canonicalized IPv6, IPv4-mapped IPv6 (`::ffff:0:0/96`), and CIDR ranges.
-- **Geo-Fencing & ASN Reputation:** Allowlist or denylist countries (`FR`, `DE`) and Autonomous Systems (`blocked_asns`).
+- **Geo-Fencing & ASN Reputation:** Allowlist or denylist countries (`FR`, `DE`, `T1` for Tor) and Autonomous Systems (`blocked_asns`).
 - **Ransomware Extension Killswitch (`PUT` / `POST` Inspection):** Inspects single and multipart uploads to block 55+ known ransomware extensions (`.lockbit`, `.blackcat`, `.encrypted`, compound extensions like `report.pdf.lockbit.id123`) plus custom extension allow/denylists.
 - **Administrative Operation Lock (`allow_admin_operations: false`):** Prevents bucket deletion, policy/ACL tampering, lifecycle modification, or versioning suspension even if the backend S3 key has full permissions.
-- **Streaming `aws-chunked` Decoder & GUI Compatibility:** Natively decodes `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (including stripping `x-amz-trailer` checksum headers for `boto3 >= 1.36`, AWS CLI v2.23+, AWS SDK v3, and Veeam) and serves synthetic `ListAllMyBucketsResult` on `GET /` so Cyberduck, S3 Browser, WinSCP, Veeam, and rclone work out-of-the-box.
+- **Streaming `aws-chunked` Decoder & GUI Compatibility:** Natively decodes `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (including stripping `x-amz-trailer` checksum headers for `boto3 >= 1.36`, AWS CLI v2.23+, AWS SDK v3, and Veeam) and serves synthetic `ListAllMyBucketsResult` on `GET /` so Cyberduck, S3 Browser, WinSCP, Veeam, and rclone work out of the box.
 
 ### Pillar 2: Zero-Exposure Cloaked Presigned URLs (`/dl/` & `/s/`)
-Standard S3 presigned URLs leak your cloud provider (`amazonaws.com`), your region, your internal bucket name, and your object hierarchy, and **cannot be revoked** once issued. S3GW replaces them with **Cloaked Presigned URLs**:
-- **AES-256-GCM Encrypted Tokens (`v1e.`):** Mint temporary download/upload links (`https://gateway.domain.tld/dl/v1e...`) where the object key, expiration, and metadata are encrypted with WebCrypto `AES-256-GCM`. Even base64 decoding reveals zero internal paths or bucket names.
+Standard S3 presigned URLs leak your cloud provider (`amazonaws.com`), your region, your internal bucket name, and your object hierarchy, and **cannot be revoked** once issued. S3 Gateway replaces them with **Cloaked Presigned URLs**:
+- **AES-256-GCM Encrypted Tokens (`v1e.`):** Mint temporary download or upload links (`https://gateway.domain.tld/dl/v1e...`) where the object key, expiration, and metadata are encrypted with WebCrypto `AES-256-GCM`. Even base64 decoding reveals zero internal paths or bucket names.
 - **Stateless HMAC Tokens (`v1.`):** Generate signed links locally in 0ms from any microservice, Python script, or Ansible playbook without calling the gateway.
-- **Standard AWS SigV4 Query Support (`?X-Amz-Signature=...`):** Drop-in compatibility with `aws s3 presign` and `boto3` presigned URLs (supports `/_/path/to/object` alias to hide the bucket name).
+- **Standard AWS SigV4 Query Support (`?X-Amz-Signature=...`):** Drop-in compatibility with `aws s3 presign` and `boto3` presigned URLs (supports `/_/path/to/object` alias to hide the bucket name), hardened with strict PickBucket `SignedHeaders` validation.
 - **Single-Use Links (`single_use: true`):** Automatically invalidates the link after the first successful download (`200`/`206`), blocking replay or link-sharing abuse (`403 SINGLE_USE_TOKEN_ALREADY_CONSUMED`).
 - **Client IP / CIDR Binding (`ip_bind`):** Cryptographically locks a presigned link to the recipient's IP or subnet (`403 TOKEN_IP_MISMATCH`).
-- **Response Header Cloaking (`cloak_backend_headers: true`):** Stealthily strips provider-identifying headers (`Server`, `x-powered-by`, `via`, `x-amz-request-id`, `x-amz-id-2`, `x-amz-bucket-region`, `x-scw-*`, `x-ovh-*`, `x-rgw-*`) and returns generic S3-compatible error XML without leaking internal gateway or provider fingerprints.
+- **Response Header Cloaking (`cloak_backend_headers: true`):** Strips provider-identifying headers (`Server`, `x-powered-by`, `via`, `x-amz-request-id`, `x-amz-id-2`, `x-amz-bucket-region`, `x-scw-*`, `x-ovh-*`, `x-rgw-*`) and returns generic S3-compatible error XML without leaking internal gateway or provider fingerprints.
 
 ### Pillar 3: DLP Volumetric Quotas & Auto-Quarantine
 - **Hourly Exfiltration Cap (`max_download_bytes_per_hour`):** Stops mass data theft in real time.
@@ -62,15 +62,17 @@ Standard S3 presigned URLs leak your cloud provider (`amazonaws.com`), your regi
 - **Instant Isolate + KV Quarantine:** Exceeding any threshold triggers an immediate `429 SlowDown` quarantine across both the isolate LRU memory cache (0ms blind window) and Cloudflare KV (`quarantine:<key>` and `quarantine:<key>:<ip>`).
 
 ### Pillar 4: AI Agents & LLM Zero-Trust Guardrails (Canary Traps & Webhook Alerting)
-Built as a **Zero-Trust Storage Gateway for Autonomous AI Agents** (LangChain, LlamaIndex, CrewAI, AutoGen, MCP S3 connectors, or plain `boto3` scripts) with **zero SDK friction**:
-- **Zero Master IAM Exposure:** AI agents authenticate using virtual gateway credentials; real AWS/Scaleway/OVH/R2 keys never enter agent prompts, sandboxes, or runtime memory, and can be revoked in 1ms.
+Built as a **Zero-Trust Storage Gateway for Autonomous AI Agents** (LangChain, LlamaIndex, CrewAI, AutoGen, Claude Code, Hermes, MCP S3 connectors, or plain `boto3` scripts) with **zero SDK friction**:
+- **Zero Master IAM Exposure:** AI agents authenticate using virtual gateway credentials; real AWS/MinIO/Scaleway/OVH/R2 keys never enter agent prompts, sandboxes, or runtime memory, and can be revoked in 1ms.
+- **Inline AI Agent Guardrails (`block_ai_agents`, `ai_read_only`, `ai_allowed_prefixes`):** Automatically detects AI agents via headers (`X-Agent-ID`, `X-Workflow-ID`, `X-Session-ID`) or known AI User-Agents, and lets you block AI agents entirely, restrict them to read-only operations (`GET`/`HEAD`/`ListObjects`), or confine them to specific key prefixes (for example `rag-public/`).
 - **Agent & Workflow Attribution Headers (Optional, Non-Blocking):** Clients and orchestration frameworks can attach `X-Agent-ID`, `X-Workflow-ID`, and `X-Session-ID` headers to attribute every S3 read/write/delete in the R2 audit trail (`ai_context`), while `User-Agent` and full `listObjects` `prefix`/`delimiter` exploration paths are always recorded.
 - **Stealth Canary Tripwires (`canary_paths`):** Configure honeypot object paths (exact keys or `folder/*` wildcards) inside `security_policy.canary_paths`. Any `GET`, `DELETE`, or batch `deleteObjects` touching a canary passes through stealthily (no warning returned to the caller), logs with `risk_level: "critical"` + `flag: "canary_tripped"`, and triggers an immediate webhook alert.
-- **Real-Time SOC Webhook Alerting (`alerting.webhook_url` / `ALERT_WEBHOOK_URL`):** Sends structured plain-text + JSON incident alerts (compatible with PagerDuty, Slack, Teams, ntfy, or custom SIEM webhooks) on **4 critical events**:
-  1. `s3gw.security.canary_tripped` — Stealth canary honeypot accessed (`GET`/`DELETE`).
-  2. `s3gw.security.ransomware_killswitch_triggered` — Ransomware extension upload blocked at the Edge (`403`).
-  3. `s3gw.security.dlp_quarantine_triggered` — Mass exfiltration, scraping loop, or mass-delete quota exceeded (`429` quarantine activated).
-  4. `s3gw.security.pickbucket_attack_blocked` — PickBucket unsigned `x-amz-copy-source` or Swift `X-Copy-From` injection blocked at the Edge (`403`).
+- **Real-Time SOC Webhook Alerting (`alerting.webhook_url` / `ALERT_WEBHOOK_URL`):** Sends structured plain-text + JSON incident alerts (compatible with PagerDuty, Slack, Teams, ntfy, or custom SIEM webhooks) on **5 critical events**:
+  1. `s3gw.security.pickbucket_attack_blocked`: PickBucket unsigned `x-amz-copy-source` or Swift `X-Copy-From` injection blocked at the Edge (`403`).
+  2. `s3gw.security.canary_tripped`: Stealth canary honeypot accessed (`GET`/`DELETE`).
+  3. `s3gw.security.ransomware_killswitch_triggered`: Ransomware extension upload blocked at the Edge (`403`).
+  4. `s3gw.security.ai_guardrail_blocked`: AI agent blocked by `block_ai_agents`, `ai_read_only`, or `ai_allowed_prefixes` (`403`).
+  5. `s3gw.security.dlp_quarantine_triggered`: Mass exfiltration, scraping loop, or mass-delete quota exceeded (`429` quarantine activated).
 
 ---
 
@@ -166,12 +168,15 @@ Save `s3gwLicence.json`:
     "blocked_extensions": [".exe", ".sh"],
     "allow_admin_operations": false,
     "ransomware_killswitch": true,
+    "block_ai_agents": false,
+    "ai_read_only": true,
+    "ai_allowed_prefixes": ["rag-public/"],
     "canary_paths": [
       "finance/2026/payroll_master_confidential.xlsx",
       "secrets/*"
     ],
     "alerting": {
-      "webhook_url": "https://your-webhook-endpoint.example.com/s3gw-alerts"
+      "webhook_url": "https://your-webhook-endpoint.yourdomain.com/s3gw-alerts"
     },
     "dlp_quotas": {
       "enabled": true,
@@ -191,11 +196,11 @@ wrangler kv key put --binding=LICENSES_KV "GW_MR_PROD_01" --path=s3gwLicence.jso
 
 > [!TIP]
 > **Zero-KV-Write Mode (for High-Throughput DAM & tamper Integration)**
-> To run S3GW with **zero KV writes** (100% read-only on KV), set `"dlp_quotas": false` (or `"disable_dlp_kv_writes": true` in the license JSON, or `DISABLE_DLP_KV_WRITES = "true"` in `wrangler.toml`). All inline IPS rules (GeoIP, IP/CIDR allow/denylists, ASN, User-Agent, Ransomware Killswitch, Admin Lock) and R2 SIEM logging remain 100% active without generating a single KV write operation.
+> To run S3 Gateway with **zero KV writes** (100% read-only on KV), set `"dlp_quotas": { "enabled": false }` (or `"disable_dlp_kv_writes": true` in the license JSON, or `DISABLE_DLP_KV_WRITES = "true"` in `wrangler.toml`). All inline IPS rules (PickBucket protection, GeoIP, IP/CIDR allow/denylists, ASN, User-Agent, AI Guardrails, Ransomware Killswitch, Admin Lock) and R2 SIEM logging remain 100% active without generating a single KV write operation.
 
 ---
 
-### Step 3: How to Use S3GW in Your Workflows
+### Step 3: How to Use S3 Gateway in Your Workflows
 
 #### A. Standard S3 CLI, SDKs, Terraform & Backup Tools
 Configure your S3 client to use `https://gateway.yourdomain.com` with your virtual `gateway.access_key` and `gateway.secret_key`:
@@ -205,7 +210,7 @@ export AWS_ACCESS_KEY_ID="GW_MR_PROD_01"
 export AWS_SECRET_ACCESS_KEY="YOUR_GATEWAY_VIRTUAL_SECRET_KEY"
 export AWS_DEFAULT_REGION="eu-west-3"
 
-# Upload an object through the S3GW Firewall
+# Upload an object through the S3 Gateway Firewall
 aws s3 cp ./shipping-label-994812.pdf s3://mr-labels-internal-prod/bordereaux/2026/colis-994812.pdf \
   --endpoint-url https://gateway.yourdomain.com
 ```
@@ -245,9 +250,9 @@ curl -s -X POST https://gateway.yourdomain.com/_s3gw/presign \
 ```
 
 When the end-user opens `https://gateway.yourdomain.com/dl/v1e...` in their browser or via `curl`:
-1. S3GW decrypts the `AES-256-GCM` token and verifies expiration, IP binding, single-use status, and security policies.
-2. S3GW signs a real S3 `GET` request to `mr-labels-internal-prod.s3.eu-west-3.amazonaws.com` on the fly.
-3. S3GW strips all AWS headers (`x-amz-*`, `Server: AmazonS3`) and streams the PDF with `Content-Disposition: attachment; filename="bon-envoi-994812.pdf"`.
+1. S3 Gateway decrypts the `AES-256-GCM` token and verifies expiration, IP binding, single-use status, and security policies.
+2. S3 Gateway signs a real S3 `GET` request to `mr-labels-internal-prod.s3.eu-west-3.amazonaws.com` on the fly.
+3. S3 Gateway strips all AWS headers (`x-amz-*`, `Server: AmazonS3`) and streams the PDF with `Content-Disposition: attachment; filename="bon-envoi-994812.pdf"`.
 
 #### C. Offline / Local Stateless Token Generation (Python / Ansible / CI)
 Need to generate millions of links locally without an HTTP call to `/_s3gw/presign`? Use `v1` HMAC tokens in 10 lines of Python:
@@ -258,7 +263,7 @@ import hmac, hashlib, json, time, base64, secrets
 def b64u(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
-def generate_offline_s3gw_url(gateway_url: str, access_key: str, secret_key: str, object_key: str, ttl: int = 900, correlation_id: str = None):
+def generate_offline_gateway_url(gateway_url: str, access_key: str, secret_key: str, object_key: str, ttl: int = 900, correlation_id: str = None):
     now = int(time.time())
     payload = {"k": object_key, "m": "GET", "iat": now, "exp": now + ttl, "jti": secrets.token_hex(8)}
     if correlation_id:
@@ -355,13 +360,13 @@ Every request (API call, presigned token mint, cloaked download, or blocked atta
 
 ## Native Integration with tamper (FIM + DSPM + DAM + DLP)
 
-S3GW is the edge engine powering **[tamper](https://tamper.one)**'s Data Access Monitoring (DAM). Connect your `R2_GATEWAY` bucket to tamper to correlate real-time S3 access logs (`who`, `when`, `from where`, `correlation_id`) with File Integrity Monitoring (FIM) and AI-powered DLP content inspection.
+S3 Gateway is the edge engine powering **[tamper](https://tamper.one)**'s Data Access Monitoring (DAM). Connect your `R2_GATEWAY` bucket to tamper to correlate real-time S3 access logs (`who`, `when`, `from where`, `correlation_id`, `ai_context`) with File Integrity Monitoring (FIM) and AI-powered DLP content inspection.
 
-> **Complete Configuration Reference:** See **[MANUAL.md](./MANUAL.md)** for a feature-by-feature How-To covering every KV license option, multi-cloud endpoint settings (AWS, Cloudflare R2, Scaleway, OVH, Wasabi, Backblaze, Oracle, IBM, On-Prem), and all 3 Cloaked Presigned URL integration modes.
+> **Complete Configuration Reference:** See **[MANUAL.md](./MANUAL.md)** for a feature-by-feature How-To covering every KV license option, multi-cloud endpoint settings (AWS, MinIO, Ceph, RustFS, Cloudflare R2, Scaleway, OVH, Wasabi, Backblaze, Oracle, IBM), AI Agent Guardrails, PickBucket protection, and all 3 Cloaked Presigned URL integration modes.
 
 ---
 
 ## License & Credits
 
-Developed by **[SIENNA](https://sienna.dev)** (creators of [tamper](https://tamper.one)).
-Released under the **[Business Source License 1.1 (BSL)](./LICENSE)** — free for internal On-Prem/DIY infrastructure usage by Developers, DevOps, and DevSecOps teams.
+Developed by **[SIENNA](https://sienna.dev)** (creators of [tamper](https://tamper.one) and [s3gw.com](https://s3gw.com)).
+Released under the **[Business Source License 1.1 (BSL)](./LICENSE)**, free for internal On-Prem/DIY infrastructure usage by Developers, DevOps, and DevSecOps teams.
