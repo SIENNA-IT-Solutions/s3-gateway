@@ -1,4 +1,4 @@
-# S3GW — Complete Operator & Developer Manual (How-To Reference)
+# S3 Gateway — Complete Operator & Developer Manual (How-To Reference)
 
 > **Scope:** Exhaustive feature-by-feature configuration manual for `s3gwGateway.js`. Every parameter documented below corresponds 1:1 to what is implemented and enforced at the Cloudflare Edge.
 
@@ -171,6 +171,7 @@ All 5 perimeter dimensions support **both a blocklist (denylist) and an allowlis
 
 ### Always-On Built-In Protections (Zero Configuration Needed)
 - **Bucket isolation:** A key bound to `"bucket": "prod-data"` can never read or write `"other-bucket"` (`403 UNAUTHORIZED_BUCKET_ACCESS`).
+- **PickBucket (`CVE-2026-97731`) Edge Virtual Patch:** Strictly enforces AWS SigV4 `SignedHeaders` rules on every presigned URL and header-signed request—any `x-amz-*` header present on the wire without being listed in `SignedHeaders` (notably unsigned `x-amz-copy-source`) is rejected at the Edge (`403 PICKBUCKET_UNSIGNED_COPY_SOURCE` / `UNSIGNED_AMZ_HEADER_FORBIDDEN`). OpenStack Swift `X-Copy-From` / `X-Copy-From-Account` headers and copy headers on cloaked `/dl/` or `/s/` links are always rejected, and `forwardToBackend` strips any unvalidated `x-amz-*` or Swift copy header before upstream re-signing.
 - **Cross-bucket copy block:** Inspects and decodes `x-amz-copy-source`; blocks any copy whose source bucket differs from `license.bucket` (`403 CROSS_BUCKET_COPY_FORBIDDEN`).
 - **Recursive path traversal defense:** Decodes up to 5 levels of URI encoding (`%252e%252e`) and blocks `.` / `..` segments (`400 PATH_TRAVERSAL_DETECTED`).
 - **SigV4 anti-replay:** Enforces constant-time HMAC comparison and ±15-minute clock skew window (`403 SIGV4_REPLAY_OR_CLOCK_SKEW`).
@@ -364,10 +365,11 @@ Place decoy filenames or folder wildcards in `canary_paths` (or alias `canary_ob
 ### Webhook Alerting (`security_policy.alerting.webhook_url`)
 - Resolution order: `license.security_policy.alerting.webhook_url` → `license.alert_webhook_url` → `env.ALERT_WEBHOOK_URL`.
 - Sends `POST` JSON containing both structured `details` and human-readable `text` / `content` fields (directly compatible with Slack, Discord, Teams, PagerDuty, ntfy, n8n, or any SIEM webhook).
-- **3 Critical Events Fired:**
+- **4 Critical Events Fired:**
   1. `s3gw.security.canary_tripped`
   2. `s3gw.security.ransomware_killswitch_triggered`
   3. `s3gw.security.dlp_quarantine_triggered`
+  4. `s3gw.security.pickbucket_attack_blocked`
 
 ---
 
@@ -404,6 +406,7 @@ S3GW intentionally returns **generic AWS-compatible XML errors** to external cal
 | `403` | `RequestTimeTooSkewed` | `SIGV4_REPLAY_OR_CLOCK_SKEW` | Client clock off by >15 min or expired presigned TTL. |
 | `403` | `AccessDenied` | `UNAUTHORIZED_BUCKET_ACCESS` | Requested bucket does not match `license.bucket` (use `license.bucket` or `_`). |
 | `403` | `AccessDenied` | `CROSS_BUCKET_COPY_FORBIDDEN` | `x-amz-copy-source` referenced another bucket. |
+| `403` | `AccessDenied` | `PICKBUCKET_UNSIGNED_COPY_SOURCE` / `PICKBUCKET_SWIFT_COPY_FORBIDDEN` / `UNSIGNED_AMZ_HEADER_FORBIDDEN` / `PICKBUCKET_CLOAKED_COPY_FORBIDDEN` | Unsigned `x-amz-*` (PickBucket `x-amz-copy-source` injection) or Swift `X-Copy-From` header rejected at the Edge; fires `s3gw.security.pickbucket_attack_blocked`. |
 | `403` | `AccessDenied` | `GEO_RESTRICTED` / `IP_NOT_ALLOWED` / `ASN_BLOCKED` / `USER_AGENT_DENYLIST` | Blocked by `security_policy` IPS rule. |
 | `403` | `AccessDenied` | `ADMIN_OPERATION_FORBIDDEN_BY_GATEWAY_POLICY` | `allow_admin_operations: false` blocked a bucket admin call. |
 | `403` | `AccessDenied` | `RANSOMWARE_EXTENSION_DETECTED` | Upload filename matched a ransomware or blocked extension. |
